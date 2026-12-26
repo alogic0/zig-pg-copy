@@ -562,3 +562,669 @@ test "project validates options and refuses unsafe table names or clobbering" {
         .output_dir = root,
     }));
 }
+
+test "Stream.selectColumns skips decoding excluded columns while enforcing field counts" {
+    const a = std.testing.allocator;
+    const dump =
+        "COPY auth.users (id, encrypted_password, email, bad_utf8) FROM stdin;\n" ++
+        "u1\t\\xzz_invalid_escape\talice@example.test\t\\xff\n" ++
+        "u2\ttrailing_backslash\\\t\\N\t\\400\n" ++
+        "\\.\n" ++
+        "COPY public.notes (id, body) FROM stdin;\n" ++
+        "n1\thello\n" ++
+        "\\.\n";
+
+    var reader: std.Io.Reader = .fixed(dump);
+    var stream = pg_copy.Stream.init(a, &reader);
+    defer stream.deinit();
+
+    var row_idx: usize = 0;
+    while (try stream.next()) |event| {
+        switch (event) {
+            .table_start => |header| {
+                if (std.mem.eql(u8, header.table, "users")) {
+                    try stream.selectColumns(&.{ "id", "email" });
+                }
+            },
+            .row => |row| {
+                row_idx += 1;
+                if (row_idx == 1) {
+                    try std.testing.expectEqual(@as(usize, 2), row.columns.len);
+                    try std.testing.expectEqualStrings("id", row.columns[0]);
+                    try std.testing.expectEqualStrings("email", row.columns[1]);
+                    try std.testing.expectEqualStrings("u1", row.values[0].?);
+                    try std.testing.expectEqualStrings("alice@example.test", row.values[1].?);
+                } else if (row_idx == 2) {
+                    try std.testing.expectEqualStrings("u2", row.values[0].?);
+                    try std.testing.expect(row.values[1] == null);
+                } else if (row_idx == 3) {
+                    // Column filter must reset automatically after table_end.
+                    try std.testing.expectEqualStrings("notes", row.table);
+                    try std.testing.expectEqual(@as(usize, 2), row.columns.len);
+                    try std.testing.expectEqualStrings("n1", row.values[0].?);
+                    try std.testing.expectEqualStrings("hello", row.values[1].?);
+                }
+            },
+            .table_end => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), row_idx);
+
+    // Field count mismatch must still fail even when the missing field is excluded.
+    const bad_count =
+        "COPY auth.users (id, secret, email) FROM stdin;\n" ++
+        "u1\ttoo_few\n" ++
+        "\\.\n";
+    var bad_reader: std.Io.Reader = .fixed(bad_count);
+    var bad_stream = pg_copy.Stream.init(a, &bad_reader);
+    defer bad_stream.deinit();
+    _ = try bad_stream.next(); // table_start
+    try bad_stream.selectColumns(&.{"id"});
+    try std.testing.expectError(error.CopyFieldCountMismatch, bad_stream.next());
+}
+
+test "TableRule allowed_columns filters columns and skips decoding malformed excluded columns" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try makeTempDir(a, io, "zig-pg-copy-allowcols");
+    defer a.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    // Excluded columns contain invalid escapes, invalid UTF-8, and invalid JSON.
+    // Because excluded columns must never be decoded or parsed, projection must succeed.
+    const dump =
+        "COPY public.accounts (id, secret_hash, email, metadata, raw_blob) FROM stdin;\n" ++
+        "a1\t\\xzz_never_decoded\tuser@example.test\tnot-valid-json\t\\xff\\400\\\n" ++
+        "\\.\n";
+
+    var reader: std.Io.Reader = .fixed(dump);
+    var proj = try pg_copy.project(a, io, &reader, .{
+        .output_dir = root,
+        .json_columns = &.{"metadata"},
+        .table_rules = &.{
+            .{
+                .source_table = "accounts",
+                .allowed_columns = &.{ "id", "email", "nonexistent_optional_col" },
+                .require_non_empty_row = true,
+            },
+        },
+    });
+    defer proj.deinit(a);
+
+    try std.testing.expectEqual(@as(u64, 1), proj.totalRows());
+    try std.testing.expectEqual(@as(?u64, 1), proj.rowCount("accounts"));
+
+    const path = try std.fmt.allocPrint(a, "{s}/data/accounts.part-0001.ndjson", .{root});
+    defer a.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(usize, 2), obj.count());
+    try std.testing.expectEqualStrings("a1", obj.get("id").?.string);
+    try std.testing.expectEqualStrings("user@example.test", obj.get("email").?.string);
+    try std.testing.expect(obj.get("secret_hash") == null);
+    try std.testing.expect(obj.get("metadata") == null);
+    try std.testing.expect(obj.get("raw_blob") == null);
+
+    // Extra field in excluded tail must still fail with CopyFieldCountMismatch.
+    const bad_dir = try std.fmt.allocPrint(a, "{s}/bad", .{root});
+    defer a.free(bad_dir);
+    var bad_reader: std.Io.Reader = .fixed(
+        "COPY public.accounts (id, secret) FROM stdin;\n" ++
+            "a1\tignored\textra\n" ++
+            "\\.\n",
+    );
+    try std.testing.expectError(error.CopyFieldCountMismatch, pg_copy.project(a, io, &bad_reader, .{
+        .output_dir = bad_dir,
+        .table_rules = &.{
+            .{
+                .source_table = "accounts",
+                .allowed_columns = &.{"id"},
+            },
+        },
+    }));
+}
+
+test "TableRule require_non_empty_row fails with MissingProjectedFields when all columns filtered out" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try makeTempDir(a, io, "zig-pg-copy-nonempty");
+    defer a.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const dump_with_row =
+        "COPY public.secrets (secret_a, secret_b) FROM stdin;\n" ++
+        "\\xzz\t\\xff\n" ++
+        "\\.\n";
+
+    // With require_non_empty_row = true, a row with 0 emitted fields must fail.
+    const fail_dir = try std.fmt.allocPrint(a, "{s}/fail", .{root});
+    defer a.free(fail_dir);
+    var r1: std.Io.Reader = .fixed(dump_with_row);
+    try std.testing.expectError(error.MissingProjectedFields, pg_copy.project(a, io, &r1, .{
+        .output_dir = fail_dir,
+        .table_rules = &.{
+            .{
+                .source_table = "secrets",
+                .allowed_columns = &.{ "id", "email" },
+                .require_non_empty_row = true,
+            },
+        },
+    }));
+
+    // With require_non_empty_row = false (default), a row with 0 emitted fields serializes as `{}`.
+    const allow_dir = try std.fmt.allocPrint(a, "{s}/allow", .{root});
+    defer a.free(allow_dir);
+    var r2: std.Io.Reader = .fixed(dump_with_row);
+    var proj_empty_obj = try pg_copy.project(a, io, &r2, .{
+        .output_dir = allow_dir,
+        .table_rules = &.{
+            .{
+                .source_table = "secrets",
+                .allowed_columns = &.{},
+                .require_non_empty_row = false,
+            },
+        },
+    });
+    defer proj_empty_obj.deinit(a);
+    const out_path = try std.fmt.allocPrint(a, "{s}/data/secrets.part-0001.ndjson", .{allow_dir});
+    defer a.free(out_path);
+    const out_bytes = try std.Io.Dir.cwd().readFileAlloc(io, out_path, a, .limited(1024));
+    defer a.free(out_bytes);
+    try std.testing.expectEqualStrings("{}\n", out_bytes);
+
+    // An empty table (0 rows) with require_non_empty_row = true succeeds cleanly.
+    const zero_rows_dir = try std.fmt.allocPrint(a, "{s}/zero", .{root});
+    defer a.free(zero_rows_dir);
+    var r3: std.Io.Reader = .fixed("COPY public.secrets (secret_a) FROM stdin;\n\\.\n");
+    var proj_zero = try pg_copy.project(a, io, &r3, .{
+        .output_dir = zero_rows_dir,
+        .table_rules = &.{
+            .{
+                .source_table = "secrets",
+                .allowed_columns = &.{"id"},
+                .require_non_empty_row = true,
+            },
+        },
+    });
+    defer proj_zero.deinit(a);
+    try std.testing.expectEqual(@as(?u64, 0), proj_zero.rowCount("secrets"));
+}
+
+test "TableRule distinguishes required tables from optional tables" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try makeTempDir(a, io, "zig-pg-copy-required");
+    defer a.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const only_base =
+        "COPY public.accounts (id) FROM stdin;\n" ++
+        "acc-1\n" ++
+        "\\.\n";
+
+    // Optional extension table omitted -> succeeds.
+    const ok_dir = try std.fmt.allocPrint(a, "{s}/ok", .{root});
+    defer a.free(ok_dir);
+    var r1: std.Io.Reader = .fixed(only_base);
+    var proj = try pg_copy.project(a, io, &r1, .{
+        .allowed_tables = &.{"accounts"},
+        .table_rules = &.{
+            .{ .source_table = "audit_logs", .required = false },
+        },
+        .output_dir = ok_dir,
+    });
+    defer proj.deinit(a);
+    try std.testing.expectEqual(@as(?u64, 1), proj.rowCount("accounts"));
+    try std.testing.expect(proj.rowCount("audit_logs") == null);
+
+    // Missing required TableRule -> fails with MissingAllowedTables even if require_all_allowed_tables = false.
+    const miss_dir = try std.fmt.allocPrint(a, "{s}/miss", .{root});
+    defer a.free(miss_dir);
+    var r2: std.Io.Reader = .fixed(only_base);
+    try std.testing.expectError(error.MissingAllowedTables, pg_copy.project(a, io, &r2, .{
+        .output_dir = miss_dir,
+        .require_all_allowed_tables = false,
+        .table_rules = &.{
+            .{ .source_table = "accounts", .required = true },
+            .{ .source_table = "ledger", .required = true },
+            .{ .source_table = "audit_logs", .required = false },
+        },
+    }));
+}
+
+test "TableRule supports output_table renaming, per-table schemas, and per-table json_columns" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try makeTempDir(a, io, "zig-pg-copy-rename");
+    defer a.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const dump =
+        "COPY public.events (id, metadata) FROM stdin;\n" ++
+        "e1\t{\"k\":\"v\"}\n" ++
+        "\\.\n" ++
+        "COPY auth.users (id, email, encrypted_password, claims, metadata) FROM stdin;\n" ++
+        "u1\tu@example.test\t\\xzz_bad\t{\"role\":\"admin\"}\tnot-parsed-as-json\n" ++
+        "\\.\n" ++
+        "COPY public.raw_notes (id, metadata) FROM stdin;\n" ++
+        "n1\tplain-text-not-json\n" ++
+        "\\.\n";
+
+    var reader: std.Io.Reader = .fixed(dump);
+    var proj = try pg_copy.project(a, io, &reader, .{
+        .output_dir = root,
+        .schema = "public",
+        .json_columns = &.{"metadata"},
+        .table_rules = &.{
+            .{ .source_table = "events", .required = true },
+            .{
+                .source_table = "users",
+                .output_table = "auth_users",
+                .schema = "auth",
+                .required = true,
+                .allowed_columns = &.{ "id", "email", "claims", "metadata" },
+                .require_non_empty_row = true,
+                .json_columns = &.{"claims"},
+            },
+            .{
+                .source_table = "raw_notes",
+                .required = true,
+                .json_columns = &.{},
+            },
+        },
+    });
+    defer proj.deinit(a);
+
+    try std.testing.expectEqual(@as(usize, 3), proj.files.len);
+    try std.testing.expectEqual(@as(?u64, 1), proj.rowCount("events"));
+    try std.testing.expectEqual(@as(?u64, 1), proj.rowCount("auth_users"));
+    try std.testing.expect(proj.rowCount("users") == null);
+    try std.testing.expectEqual(@as(?u64, 1), proj.rowCount("raw_notes"));
+
+    // Verify renamed file path, PartFile.table, and SHA-256.
+    try std.testing.expectEqualStrings("auth_users", proj.files[1].table);
+    try std.testing.expectEqualStrings("data/auth_users.part-0001.ndjson", proj.files[1].relative_path);
+    const auth_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, proj.files[1].relative_path });
+    defer a.free(auth_path);
+    const actual_hash = try sha256File(io, auth_path);
+    try std.testing.expectEqualStrings(&actual_hash, &proj.files[1].sha256);
+
+    const auth_bytes = try std.Io.Dir.cwd().readFileAlloc(io, auth_path, a, .limited(4096));
+    defer a.free(auth_bytes);
+    var auth_parsed = try std.json.parseFromSlice(std.json.Value, a, auth_bytes, .{});
+    defer auth_parsed.deinit();
+    const auth_obj = auth_parsed.value.object;
+    try std.testing.expectEqualStrings("u1", auth_obj.get("id").?.string);
+    try std.testing.expectEqualStrings("admin", auth_obj.get("claims").?.object.get("role").?.string);
+    try std.testing.expectEqualStrings("not-parsed-as-json", auth_obj.get("metadata").?.string);
+    try std.testing.expect(auth_obj.get("encrypted_password") == null);
+
+    // Verify raw_notes had metadata kept as plain string via `json_columns = &.{}`.
+    const notes_path = try std.fmt.allocPrint(a, "{s}/data/raw_notes.part-0001.ndjson", .{root});
+    defer a.free(notes_path);
+    const notes_bytes = try std.Io.Dir.cwd().readFileAlloc(io, notes_path, a, .limited(4096));
+    defer a.free(notes_bytes);
+    var notes_parsed = try std.json.parseFromSlice(std.json.Value, a, notes_bytes, .{});
+    defer notes_parsed.deinit();
+    try std.testing.expectEqualStrings("plain-text-not-json", notes_parsed.value.object.get("metadata").?.string);
+
+    // Unsafe output_table or duplicate output_table in rules must be rejected.
+    const err_dir = try std.fmt.allocPrint(a, "{s}/err", .{root});
+    defer a.free(err_dir);
+    var r_unsafe: std.Io.Reader = .fixed("");
+    try std.testing.expectError(error.UnsafeTableName, pg_copy.project(a, io, &r_unsafe, .{
+        .output_dir = err_dir,
+        .table_rules = &.{.{ .source_table = "users", .output_table = "../bad" }},
+    }));
+
+    var r_dup: std.Io.Reader = .fixed("");
+    try std.testing.expectError(error.DuplicateAllowedTable, pg_copy.project(a, io, &r_dup, .{
+        .output_dir = err_dir,
+        .table_rules = &.{
+            .{ .source_table = "users", .schema = "public", .output_table = "same_out" },
+            .{ .source_table = "users", .schema = "auth", .output_table = "same_out" },
+        },
+    }));
+
+    // Wrong schema for a table that exists in another schema returns DisallowedSchema.
+    var r_schema: std.Io.Reader = .fixed("COPY public.users (id) FROM stdin;\n1\n\\.\n");
+    try std.testing.expectError(error.DisallowedSchema, pg_copy.project(a, io, &r_schema, .{
+        .output_dir = err_dir,
+        .table_rules = &.{
+            .{ .source_table = "events", .schema = "public" },
+            .{ .source_table = "users", .schema = "auth", .output_table = "auth_users" },
+        },
+    }));
+}
+
+test "on_row supports conditional field redaction, arena mutations, part sizing, and error propagation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try makeTempDir(a, io, "zig-pg-copy-onrow");
+    defer a.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const State = struct {
+        seen_rows: usize = 0,
+        redacted_rows: usize = 0,
+        fail_on_id: ?[]const u8 = null,
+
+        fn transform(
+            ctx: ?*anyopaque,
+            row_alloc: std.mem.Allocator,
+            output_table: []const u8,
+            row: *std.json.ObjectMap,
+        ) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.seen_rows += 1;
+            if (self.fail_on_id) |bad_id| {
+                if (row.get("id")) |id_val| {
+                    if (id_val == .string and std.mem.eql(u8, id_val.string, bad_id)) {
+                        return error.CustomRowRejected;
+                    }
+                }
+            }
+            if (std.mem.eql(u8, output_table, "uploads")) {
+                const owner = row.get("owner_id");
+                const missing_owner = owner == null or owner.? == .null or
+                    (owner.? == .string and owner.?.string.len == 0);
+                if (missing_owner) {
+                    _ = row.orderedRemove("original_filename");
+                    self.redacted_rows += 1;
+                }
+                const tag = try std.fmt.allocPrint(row_alloc, "tbl:{s}", .{output_table});
+                try row.put(row_alloc, "source_tag", .{ .string = tag });
+            }
+        }
+    };
+
+    const dump =
+        "COPY public.uploads (id, owner_id, original_filename, metadata) FROM stdin;\n" ++
+        "u1\towner-1\treport.csv\t{\"v\":1}\n" ++
+        "u2\t\\N\tprivate-anon.csv\t{\"v\":2}\n" ++
+        "u3\t\tempty-owner.csv\t\\N\n" ++
+        "\\.\n";
+
+    var state: State = .{};
+    const ok_dir = try std.fmt.allocPrint(a, "{s}/ok", .{root});
+    defer a.free(ok_dir);
+    var r1: std.Io.Reader = .fixed(dump);
+    var proj = try pg_copy.project(a, io, &r1, .{
+        .output_dir = ok_dir,
+        .json_columns = &.{"metadata"},
+        .on_row = State.transform,
+        .on_row_ctx = &state,
+        .table_rules = &.{
+            .{
+                .source_table = "uploads",
+                .allowed_columns = &.{ "id", "owner_id", "original_filename", "metadata" },
+                .require_non_empty_row = true,
+            },
+        },
+    });
+    defer proj.deinit(a);
+
+    try std.testing.expectEqual(@as(usize, 3), state.seen_rows);
+    try std.testing.expectEqual(@as(usize, 2), state.redacted_rows);
+
+    const out_path = try std.fmt.allocPrint(a, "{s}/data/uploads.part-0001.ndjson", .{ok_dir});
+    defer a.free(out_path);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, out_path, a, .limited(8192));
+    defer a.free(content);
+
+    var lines = std.mem.tokenizeScalar(u8, content, '\n');
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, lines.next().?, .{});
+        defer p.deinit();
+        const obj = p.value.object;
+        try std.testing.expectEqualStrings("u1", obj.get("id").?.string);
+        try std.testing.expectEqualStrings("report.csv", obj.get("original_filename").?.string);
+        try std.testing.expectEqualStrings("tbl:uploads", obj.get("source_tag").?.string);
+        try std.testing.expectEqual(@as(i64, 1), obj.get("metadata").?.object.get("v").?.integer);
+    }
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, lines.next().?, .{});
+        defer p.deinit();
+        const obj = p.value.object;
+        try std.testing.expectEqualStrings("u2", obj.get("id").?.string);
+        try std.testing.expect(obj.get("owner_id").? == .null);
+        try std.testing.expect(obj.get("original_filename") == null);
+        try std.testing.expectEqualStrings("tbl:uploads", obj.get("source_tag").?.string);
+    }
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, lines.next().?, .{});
+        defer p.deinit();
+        const obj = p.value.object;
+        try std.testing.expectEqualStrings("u3", obj.get("id").?.string);
+        try std.testing.expectEqualStrings("", obj.get("owner_id").?.string);
+        try std.testing.expect(obj.get("original_filename") == null);
+    }
+    try std.testing.expect(lines.next() == null);
+
+    // Transform errors must propagate cleanly without memory leaks.
+    var fail_state: State = .{ .fail_on_id = "u2" };
+    const fail_dir = try std.fmt.allocPrint(a, "{s}/fail", .{root});
+    defer a.free(fail_dir);
+    var r2: std.Io.Reader = .fixed(dump);
+    try std.testing.expectError(error.CustomRowRejected, pg_copy.project(a, io, &r2, .{
+        .output_dir = fail_dir,
+        .json_columns = &.{"metadata"},
+        .on_row = State.transform,
+        .on_row_ctx = &fail_state,
+        .allowed_tables = &.{"uploads"},
+    }));
+
+    // Post-transform expansion exceeding part_limit_bytes fails with SourceRowTooLarge.
+    const Expander = struct {
+        fn expand(
+            _: ?*anyopaque,
+            row_alloc: std.mem.Allocator,
+            _: []const u8,
+            row: *std.json.ObjectMap,
+        ) anyerror!void {
+            const big = try row_alloc.alloc(u8, 64);
+            @memset(big, 'x');
+            try row.put(row_alloc, "padded", .{ .string = big });
+        }
+    };
+    const big_dir = try std.fmt.allocPrint(a, "{s}/big", .{root});
+    defer a.free(big_dir);
+    var r3: std.Io.Reader = .fixed("COPY public.uploads (id) FROM stdin;\n1\n\\.\n");
+    try std.testing.expectError(error.SourceRowTooLarge, pg_copy.project(a, io, &r3, .{
+        .output_dir = big_dir,
+        .part_limit_bytes = 32,
+        .on_row = Expander.expand,
+        .allowed_tables = &.{"uploads"},
+    }));
+}
+
+test "Projector combines multiple schemas into one Projection and rejects cross-stream duplicates" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try makeTempDir(a, io, "zig-pg-copy-multistream");
+    defer a.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const public_dump =
+        "-- public schema dump\n" ++
+        "COPY public.accounts (id, metadata) FROM stdin;\n" ++
+        "acc-1\t{\"tier\":\"pro\"}\n" ++
+        "\\.\n" ++
+        "COPY public.uploads (id, owner_id, original_filename) FROM stdin;\n" ++
+        "up-1\t\\N\tsecret.txt\n" ++
+        "\\.\n";
+
+    const auth_dump =
+        "-- auth schema dump\n" ++
+        "COPY auth.users (id, encrypted_password, email) FROM stdin;\n" ++
+        "u-1\t\\xzz_secret_hash\talice@example.test\n" ++
+        "u-2\t\\xff_secret_hash\tbob@example.test\n" ++
+        "\\.\n" ++
+        "COPY auth.identities (user_id, provider, provider_id, secret_token) FROM stdin;\n" ++
+        "u-1\temail\tu-1\t\\400_ignored\n" ++
+        "\\.\n";
+
+    const Redactor = struct {
+        fn onRow(
+            _: ?*anyopaque,
+            _: std.mem.Allocator,
+            output_table: []const u8,
+            row: *std.json.ObjectMap,
+        ) anyerror!void {
+            if (std.mem.eql(u8, output_table, "uploads")) {
+                if (row.get("owner_id")) |v| {
+                    if (v == .null or (v == .string and v.string.len == 0)) {
+                        _ = row.orderedRemove("original_filename");
+                    }
+                }
+            }
+        }
+    };
+
+    const ok_dir = try std.fmt.allocPrint(a, "{s}/ok", .{root});
+    defer a.free(ok_dir);
+    {
+        var projector = try pg_copy.Projector.init(a, io, .{
+            .output_dir = ok_dir,
+            .part_limit_bytes = 1024,
+            .json_columns = &.{"metadata"},
+            .on_row = Redactor.onRow,
+        });
+        defer projector.deinit();
+
+        var pub_reader: std.Io.Reader = .fixed(public_dump);
+        try projector.projectStream(&pub_reader, .{
+            .schema = "public",
+            .allowed_tables = &.{"accounts"},
+            .table_rules = &.{
+                .{
+                    .source_table = "uploads",
+                    .required = false,
+                    .allowed_columns = &.{ "id", "owner_id", "original_filename" },
+                    .require_non_empty_row = true,
+                },
+                .{
+                    .source_table = "optional_missing",
+                    .required = false,
+                },
+            },
+        });
+
+        try std.testing.expect(projector.hasTable("accounts"));
+        try std.testing.expect(projector.hasTable("uploads"));
+        try std.testing.expect(!projector.hasTable("optional_missing"));
+        try std.testing.expect(!projector.hasTable("auth_users"));
+
+        var auth_reader: std.Io.Reader = .fixed(auth_dump);
+        try projector.projectStream(&auth_reader, .{
+            .schema = "auth",
+            .table_rules = &.{
+                .{
+                    .source_table = "users",
+                    .output_table = "auth_users",
+                    .required = true,
+                    .allowed_columns = &.{ "id", "email" },
+                    .require_non_empty_row = true,
+                },
+                .{
+                    .source_table = "identities",
+                    .output_table = "auth_identities",
+                    .required = true,
+                    .allowed_columns = &.{ "user_id", "provider", "provider_id" },
+                    .require_non_empty_row = true,
+                },
+            },
+        });
+
+        try std.testing.expect(projector.hasTable("auth_users"));
+        try std.testing.expect(projector.hasTable("auth_identities"));
+
+        var projection = try projector.finish();
+        defer projection.deinit(a);
+
+        // Further operations after finish() must fail cleanly.
+        try std.testing.expectError(error.ProjectorAlreadyFinished, projector.finish());
+        var extra_reader: std.Io.Reader = .fixed("");
+        try std.testing.expectError(
+            error.ProjectorAlreadyFinished,
+            projector.projectStream(&extra_reader, .{}),
+        );
+
+        try std.testing.expectEqual(@as(usize, 4), projection.files.len);
+        try std.testing.expectEqual(@as(usize, 4), projection.table_counts.len);
+        try std.testing.expectEqual(@as(u64, 5), projection.totalRows());
+        try std.testing.expectEqual(@as(?u64, 1), projection.rowCount("accounts"));
+        try std.testing.expectEqual(@as(?u64, 1), projection.rowCount("uploads"));
+        try std.testing.expectEqual(@as(?u64, 2), projection.rowCount("auth_users"));
+        try std.testing.expectEqual(@as(?u64, 1), projection.rowCount("auth_identities"));
+
+        // Verify SHA-256 and byte sizes of all combined parts across both streams.
+        for (projection.files) |part| {
+            const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ ok_dir, part.relative_path });
+            defer a.free(full);
+            const stat = try std.Io.Dir.cwd().statFile(io, full, .{});
+            try std.testing.expectEqual(part.bytes, stat.size);
+            const actual_hash = try sha256File(io, full);
+            try std.testing.expectEqualStrings(&actual_hash, &part.sha256);
+        }
+
+        // Verify redaction happened in public stream's uploads part.
+        const uploads_path = try std.fmt.allocPrint(a, "{s}/data/uploads.part-0001.ndjson", .{ok_dir});
+        defer a.free(uploads_path);
+        const uploads_bytes = try std.Io.Dir.cwd().readFileAlloc(io, uploads_path, a, .limited(4096));
+        defer a.free(uploads_bytes);
+        var up_parsed = try std.json.parseFromSlice(std.json.Value, a, uploads_bytes, .{});
+        defer up_parsed.deinit();
+        try std.testing.expect(up_parsed.value.object.get("original_filename") == null);
+    }
+
+    // Duplicate logical output table across streams must fail with error.DuplicateTable.
+    const dup_dir = try std.fmt.allocPrint(a, "{s}/dup", .{root});
+    defer a.free(dup_dir);
+    {
+        var projector = try pg_copy.Projector.init(a, io, .{ .output_dir = dup_dir });
+        defer projector.deinit();
+
+        var s1: std.Io.Reader = .fixed("COPY public.auth_users (id) FROM stdin;\n1\n\\.\n");
+        try projector.projectStream(&s1, .{
+            .schema = "public",
+            .allowed_tables = &.{"auth_users"},
+        });
+
+        var s2: std.Io.Reader = .fixed("COPY auth.users (id) FROM stdin;\n2\n\\.\n");
+        try std.testing.expectError(error.DuplicateTable, projector.projectStream(&s2, .{
+            .schema = "auth",
+            .table_rules = &.{
+                .{ .source_table = "users", .output_table = "auth_users" },
+            },
+        }));
+    }
+
+    // Missing required table from second stream must fail in finish().
+    const miss_dir = try std.fmt.allocPrint(a, "{s}/miss", .{root});
+    defer a.free(miss_dir);
+    {
+        var projector = try pg_copy.Projector.init(a, io, .{ .output_dir = miss_dir });
+        defer projector.deinit();
+
+        var s1: std.Io.Reader = .fixed("COPY public.accounts (id) FROM stdin;\n1\n\\.\n");
+        try projector.projectStream(&s1, .{
+            .schema = "public",
+            .allowed_tables = &.{"accounts"},
+        });
+
+        var s2: std.Io.Reader = .fixed("");
+        try projector.projectStream(&s2, .{
+            .schema = "auth",
+            .table_rules = &.{
+                .{ .source_table = "users", .output_table = "auth_users", .required = true },
+            },
+        });
+
+        try std.testing.expectError(error.MissingAllowedTables, projector.finish());
+    }
+}

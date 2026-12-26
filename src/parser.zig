@@ -254,6 +254,9 @@ pub const Stream = struct {
     ended_header: ?CopyHeader = null,
     row_arena: std.heap.ArenaAllocator,
     row_values: std.ArrayList(?[]const u8) = .empty,
+    column_mask: std.ArrayList(bool) = .empty,
+    selected_columns: std.ArrayList([]const u8) = .empty,
+    has_column_filter: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, reader: *std.Io.Reader) Stream {
         return .{
@@ -267,8 +270,42 @@ pub const Stream = struct {
         if (self.current_header) |*h| h.deinit(self.allocator);
         if (self.ended_header) |*h| h.deinit(self.allocator);
         self.row_values.deinit(self.allocator);
+        self.column_mask.deinit(self.allocator);
+        self.selected_columns.deinit(self.allocator);
         self.row_arena.deinit();
         self.* = undefined;
+    }
+
+    fn clearColumnFilter(self: *Stream) void {
+        self.has_column_filter = false;
+        self.column_mask.clearRetainingCapacity();
+        self.selected_columns.clearRetainingCapacity();
+    }
+
+    /// Restrict decoding for the currently active `COPY` table to columns listed in
+    /// `allowed_columns`. Excluded columns are not decoded or allocated while row field
+    /// counts are still validated against the full `COPY` header.
+    /// Call after receiving `.table_start`. Reset automatically on `.table_end` or `skipTable()`.
+    pub fn selectColumns(self: *Stream, allowed_columns: []const []const u8) error{OutOfMemory}!void {
+        const header = &(self.current_header orelse return);
+        self.column_mask.clearRetainingCapacity();
+        self.selected_columns.clearRetainingCapacity();
+        try self.column_mask.ensureTotalCapacity(self.allocator, header.columns.len);
+        try self.selected_columns.ensureTotalCapacity(self.allocator, header.columns.len);
+        for (header.columns) |col| {
+            var allowed = false;
+            for (allowed_columns) |candidate| {
+                if (std.mem.eql(u8, col, candidate)) {
+                    allowed = true;
+                    break;
+                }
+            }
+            self.column_mask.appendAssumeCapacity(allowed);
+            if (allowed) {
+                self.selected_columns.appendAssumeCapacity(col);
+            }
+        }
+        self.has_column_filter = true;
     }
 
     /// Advance to the next stream event (`table_start`, `row`, or `table_end`),
@@ -283,6 +320,7 @@ pub const Stream = struct {
             while (try self.reader.takeDelimiter('\n')) |raw| {
                 const line = std.mem.trimEnd(u8, raw, "\r\n");
                 if (!std.mem.startsWith(u8, line, "COPY ")) continue;
+                self.clearColumnFilter();
                 self.current_header = try parseCopyHeader(self.allocator, line);
                 return .{ .table_start = &self.current_header.? };
             }
@@ -293,6 +331,7 @@ pub const Stream = struct {
         const raw = (try self.reader.takeDelimiter('\n')) orelse return error.UnterminatedCopyData;
         const line = std.mem.trimEnd(u8, raw, "\r\n");
         if (std.mem.eql(u8, line, "\\.")) {
+            self.clearColumnFilter();
             self.ended_header = self.current_header;
             self.current_header = null;
             const ended = &self.ended_header.?;
@@ -301,11 +340,13 @@ pub const Stream = struct {
 
         _ = self.row_arena.reset(.retain_capacity);
         self.row_values.clearRetainingCapacity();
-        try self.row_values.ensureTotalCapacity(self.allocator, header.columns.len);
+        const out_columns = if (self.has_column_filter) self.selected_columns.items else header.columns;
+        try self.row_values.ensureTotalCapacity(self.allocator, out_columns.len);
 
         var fields = std.mem.splitScalar(u8, line, '\t');
-        for (header.columns) |_| {
+        for (header.columns, 0..) |_, col_idx| {
             const field = fields.next() orelse return error.CopyFieldCountMismatch;
+            if (self.has_column_filter and !self.column_mask.items[col_idx]) continue;
             const decoded = try decodeCopyValue(self.row_arena.allocator(), field);
             self.row_values.appendAssumeCapacity(decoded);
         }
@@ -314,7 +355,7 @@ pub const Stream = struct {
         return .{ .row = .{
             .schema = header.schema,
             .table = header.table,
-            .columns = header.columns,
+            .columns = out_columns,
             .values = self.row_values.items,
         } };
     }
@@ -328,6 +369,7 @@ pub const Stream = struct {
             const raw = (try self.reader.takeDelimiter('\n')) orelse return error.UnterminatedCopyData;
             const line = std.mem.trimEnd(u8, raw, "\r\n");
             if (std.mem.eql(u8, line, "\\.")) {
+                self.clearColumnFilter();
                 self.current_header.?.deinit(self.allocator);
                 self.current_header = null;
                 return;
